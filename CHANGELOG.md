@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.12] - 2026-12-22
+### Fixed
+- `install.sh` detaches the auto-launched Settings GUI from its stdio, so
+  piping the installer output (for example `./install.sh | tail`) no longer
+  hangs waiting for EOF. (#66)
+
 ## [2.4.11] - 2026-12-22
 ### Changed
 - Extracted session-lock handling (lock command chain, async locking, lock

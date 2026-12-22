@@ -139,7 +139,9 @@ gtk-update-icon-cache ~/.local/share/icons 2>/dev/null || true
 
 echo "Done."
 if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
-  ~/.local/bin/material-screensaver-gui.py &
+  # Detach the GUI from the installer's stdio: otherwise a caller piping
+  # install.sh output (e.g. `./install.sh | tail`) waits forever for EOF.
+  ~/.local/bin/material-screensaver-gui.py </dev/null >/dev/null 2>&1 &
 else
   echo "No DISPLAY — skipping GUI launch. Run material-screensaver-gui.py manually after login."
 fi

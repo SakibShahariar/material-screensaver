@@ -28,6 +28,12 @@ class TestScriptsAndUnits(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_installer_detaches_background_gui_from_stdio(self):
+        # A piped installer must still reach EOF: the auto-launched settings
+        # GUI must not inherit install.sh's stdout/stderr (#66).
+        sh = self._read("install.sh")
+        self.assertIn("material-screensaver-gui.py </dev/null >/dev/null 2>&1 &", sh)
+
     def test_desktop_exec_uses_resolvable_path(self):
         text = self._read("applications/material-screensaver-settings.desktop")
         m = re.search(r"^Exec=(.+)$", text, re.M)
