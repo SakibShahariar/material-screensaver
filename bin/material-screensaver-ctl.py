@@ -62,7 +62,7 @@ _saved_shell_toggle = None  # saved shell toggle-overview
 _is_showing = False  # guard double-Show TOCTOU
 _pending_sources = []  # GLib source ids for fullscreen retry / gc to cancel on Hide
 _viewer_process = None  # subprocess.Popen for isolated viewer (daemon only, keeps daemon 30M flat)
-_viewer_child_watch_id = None  # GLib child-watch source; removed before synchronous Hide/reap
+_viewer_child_watch_id = None  # exit-poll source id; removed before synchronous Hide/reap
 _ephemeral_ctx = None  # single ephemeral WebContext reused across Shows (fixes per-Show leak)
 _is_viewer_mode = False  # True in viewer subprocess (isolated WebKit, daemon stays lean)
 _viewer_loop = None  # GLib.MainLoop for viewer subprocess
@@ -1910,24 +1910,22 @@ def show_viewer():
             _viewer_process = None
         _daemon_switch_to_active_watch()
         _schedule_lock()
-        # GLib owns the child wait so the daemon does not poll every 500 ms.
+        # Popen owns reaping. A GLib child watch would waitid() on the same pid
+        # and warn with ECHILD once hide_viewer() has called Popen.wait() (#65),
+        # so poll the child instead; the interval matches the old fallback check.
         try:
             from gi.repository import GLib
             if _viewer_process is not None:
-                watched_pid = _viewer_process.pid
 
-                def _on_child_exit(pid, wait_status, _user_data=None):
+                def _check_viewer_exit():
                     global _is_showing, _viewer_process, _viewer_child_watch_id
+                    if _viewer_process is None:
+                        _viewer_child_watch_id = None
+                        return False
+                    returncode = _viewer_process.poll()
+                    if returncode is None:
+                        return True
                     _viewer_child_watch_id = None
-                    if _viewer_process is None or _viewer_process.pid != pid:
-                        return
-                    try:
-                        returncode = os.waitstatus_to_exitcode(wait_status)
-                    except (AttributeError, ValueError):
-                        returncode = 0 if wait_status == 0 else 1
-                    # GLib has already reaped the process; populate Popen's
-                    # cached status so later poll()/wait() calls do not wait again.
-                    _viewer_process.returncode = returncode
                     _handle_viewer_exit(returncode)
                     _is_showing = False
                     _viewer_process = None
@@ -1938,9 +1936,9 @@ def show_viewer():
                         except Exception as exc:
                             print(f"Viewer-exit cleanup failed ({cleanup.__name__}): {exc}",
                                   file=sys.stderr)
+                    return False
 
-                _viewer_child_watch_id = GLib.child_watch_add(
-                    GLib.PRIORITY_DEFAULT, watched_pid, _on_child_exit)
+                _viewer_child_watch_id = GLib.timeout_add(250, _check_viewer_exit)
             else:
                 # In-process fallback has no child to watch; retain a light
                 # visibility check only for that exceptional path.
@@ -2009,7 +2007,7 @@ def hide_viewer():
         except Exception as exc:
             _dbg(f"Suppressed non-fatal exception in hide_viewer: {exc}")
         return True
-    # Hide reaps synchronously, so remove GLib's competing child watch first.
+    # Hide reaps synchronously, so remove the competing exit-poll source first.
     if _viewer_child_watch_id is not None:
         try:
             from gi.repository import GLib

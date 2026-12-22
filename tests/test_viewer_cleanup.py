@@ -58,6 +58,14 @@ class TestCleanupWiring(unittest.TestCase):
         self.assertIn("w.set_child(None)", teardown)
         self.assertIn("web.terminate_web_process()", teardown)
 
+    def test_viewer_child_is_reaped_only_by_popen(self):
+        # A GLib child watch would waitid() on the same pid that hide_viewer()
+        # reaps via Popen.wait(), logging an ECHILD warning (#65).
+        source = self._source()
+        self.assertNotIn("child_watch_add", source)
+        self.assertIn("_viewer_child_watch_id = GLib.timeout_add(250, _check_viewer_exit)", source)
+        self.assertIn("returncode = _viewer_process.poll()", source)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

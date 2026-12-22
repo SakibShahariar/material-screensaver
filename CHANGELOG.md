@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `install.sh` detaches the auto-launched Settings GUI from its stdio, so
   piping the installer output (for example `./install.sh | tail`) no longer
   hangs waiting for EOF. (#66)
+- The daemon polls the viewer subprocess with `Popen.poll()` instead of
+  registering a GLib child watch. Both used to wait on the same pid, so hiding
+  the viewer logged a `waitid ... No child processes` warning after the
+  synchronous reap. (#65)
 
 ## [2.4.11] - 2026-12-22
 ### Changed
