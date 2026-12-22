@@ -143,17 +143,32 @@ class TestLockTimer(unittest.TestCase):
         self.GLib.timeout_add(ms, loop.quit)
         loop.run()
 
+    def _run_until(self, predicate, timeout_ms=10000):
+        """Run the loop until predicate() is true (or the timeout elapses)."""
+        loop = self.GLib.MainLoop()
+
+        def check():
+            if predicate():
+                loop.quit()
+                return False
+            return True
+
+        self.GLib.timeout_add(50, check)
+        self.GLib.timeout_add(timeout_ms, loop.quit)
+        loop.run()
+
     def test_schedules_timeout_and_locks_before_hiding(self):
         session_lock.schedule_lock(self.ns)
         self.assertIsNotNone(self.ns._lock_timeout_id)
-        self._run_for(1500)
+        self._run_until(lambda: "hide" in self.calls)
         self.assertEqual(self.calls, ["lock", "hide"])
 
     def test_cancel_removes_pending_timeout(self):
         session_lock.schedule_lock(self.ns)
         session_lock.cancel_lock(self.ns)
         self.assertIsNone(self.ns._lock_timeout_id)
-        self._run_for(1200)
+        # Longer than the 1 s lock delay: the removed source must never fire.
+        self._run_for(2500)
         self.assertEqual(self.calls, [])
 
     def test_zero_disables_timer(self):
