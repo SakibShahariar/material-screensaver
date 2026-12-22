@@ -170,8 +170,11 @@ class TestCountdownCancellation(unittest.TestCase):
 
     def test_viewer_input_does_not_restart_lock_deadline(self):
         import pathlib
-        source = (pathlib.Path(support.REPO_ROOT) / "bin" / "material-screensaver-ctl.py").read_text(
-            encoding="utf-8")
+        bin_dir = pathlib.Path(support.REPO_ROOT) / "bin"
+        source = (
+            (bin_dir / "material-screensaver-ctl.py").read_text(encoding="utf-8")
+            + (bin_dir / "material_screensaver_session_lock.py").read_text(encoding="utf-8")
+        )
         self.assertNotIn("def restart_countdown(", source)
         self.assertEqual(source.count("_notify_lock_activity()"), 4)  # 3 handlers + def
         self.assertNotIn("restart_countdown()", source)

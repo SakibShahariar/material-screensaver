@@ -74,7 +74,11 @@ class TestHtmlBasics(unittest.TestCase):
         self.assertLessEqual(len(silent_catches), 1, "unexpected silent broad exception handlers")
 
     def test_lifecycle_events_are_journal_visible_and_avoid_hook_contents(self):
-        source = _read(os.path.join(support.REPO_ROOT, "bin", "material-screensaver-ctl.py"))
+        # Lock lifecycle events are emitted from the extracted session-lock module.
+        source = (
+            _read(os.path.join(support.REPO_ROOT, "bin", "material-screensaver-ctl.py"))
+            + _read(os.path.join(support.REPO_ROOT, "bin", "material_screensaver_session_lock.py"))
+        )
         for event in (
             "inhibit_acquired", "inhibit_released", "inhibit_unavailable", "viewer_spawned", "viewer_exit",
             "idle_watch_registered", "active_watch_registered",

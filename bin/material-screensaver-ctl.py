@@ -28,6 +28,7 @@ import material_screensaver_scene as scene_selection
 import material_screensaver_scene_uri as scene_uri_store
 import material_screensaver_process as process_store
 import material_screensaver_dbus as dbus_client
+import material_screensaver_session_lock as session_lock
 import random
 import subprocess
 import atexit
@@ -72,6 +73,10 @@ _activity_reset_last = None  # monotonic timestamp of the last viewer activity r
 
 _valid_int = config_store._valid_int
 normalize_config = config_store.normalize_config
+
+# Session-lock logic lives in material_screensaver_session_lock; it
+# resolves dependencies through this proxy so ctl-level monkey patches apply.
+_CTL_NS = session_lock.CtlNamespace(globals())
 
 
 def load_config():
@@ -1290,74 +1295,6 @@ def is_viewer_active():
     # We don't check here to avoid false positives during normal hide, but hide_viewer will clean anyway
     return False
 
-# Locks the session once the screensaver has been visible for lock_after_seconds.
-# Ordered by preference; each candidate must report success (rc==0) or the next
-# one is tried. A failing call (rc!=0, e.g. org.gnome.ScreenSaver absent on
-# modern GNOME) falls through instead of silently stopping the chain.
-LOCK_COMMANDS = [
-    ["gdbus", "call", "--session", "--dest", "org.gnome.ScreenSaver",
-     "--object-path", "/org/gnome/ScreenSaver",
-     "--method", "org.gnome.ScreenSaver.Lock"],
-    ["loginctl", "lock-session"],
-    ["xdg-screensaver", "lock"],
-]
-
-def _lock_screen():
-    """Try supported session-lock commands; return True only when one succeeds."""
-    for cmd in LOCK_COMMANDS:
-        try:
-            r = subprocess.run(cmd, capture_output=True, timeout=3)
-        except Exception as exc:
-            print(f"Session lock command failed ({cmd[0]}): {exc}", file=sys.stderr)
-            continue  # binary missing or timed out -> try the next candidate
-        if r.returncode == 0:
-            _log_event("session_lock_succeeded", backend=cmd[0])
-            return True
-        _log_event("session_lock_backend_failed", backend=cmd[0], status=r.returncode)
-        detail = (r.stderr or b"").decode("utf-8", errors="replace").strip()
-        suffix = f": {detail}" if detail else ""
-        print(
-            f"Session lock command failed ({cmd[0]}, exit {r.returncode}){suffix}",
-            file=sys.stderr,
-        )
-    _log_event("session_lock_failed")
-    print("Unable to lock the session: all lock commands failed; keeping screensaver visible.", file=sys.stderr)
-    return False
-
-def _lock_screen_async(on_complete):
-    """Try lock commands without blocking GLib's main loop.
-
-    The callback receives True only after a command exits successfully. Failed
-    candidates fall through in order, just like _lock_screen().
-    """
-    try:
-        import threading
-        import gi
-        gi.require_version("GLib", "2.0")
-        from gi.repository import GLib
-    except Exception as exc:
-        print(f"Cannot use asynchronous session locking: {exc}", file=sys.stderr)
-        on_complete(False)
-        return
-
-    def lock_in_background():
-        try:
-            locked = _lock_screen()
-        except Exception as exc:
-            print(f"Session lock worker failed: {exc}", file=sys.stderr)
-            locked = False
-        try:
-            GLib.idle_add(on_complete, locked, priority=GLib.PRIORITY_DEFAULT)
-        except Exception as exc:
-            print(f"Could not return session lock result to GTK: {exc}", file=sys.stderr)
-
-    try:
-        threading.Thread(target=lock_in_background, name="material-screensaver-lock", daemon=True).start()
-    except Exception as exc:
-        print(f"Could not start session lock worker: {exc}", file=sys.stderr)
-        on_complete(False)
-
-
 def _idle_watch_needs_refresh(
     current_idle_seconds, last_idle_seconds, watch_id,
     viewer_active=False, session_locked=False,
@@ -1424,228 +1361,54 @@ def _run_user_hook(event):
         print(f"Could not start configured {event} hook: {exc}", file=sys.stderr)
 
 
+# Locks the session once the screensaver has been visible for lock_after_seconds.
+# Ordered by preference; each candidate must report success (rc==0) or the next
+# one is tried. A failing call (rc!=0, e.g. org.gnome.ScreenSaver absent on
+# modern GNOME) falls through instead of silently stopping the chain.
+# Implementation: material_screensaver_session_lock; these wrappers preserve
+# the historical call sites and test patch points.
+LOCK_COMMANDS = session_lock.LOCK_COMMANDS
+
+
+def _lock_screen():
+    return session_lock.lock_screen(_CTL_NS)
+
+
+def _lock_screen_async(on_complete):
+    return session_lock.lock_screen_async(_CTL_NS, on_complete)
+
+
 def _on_screen_saver_active_changed(active):
-    """Track GNOME lock state and keep idle callbacks from reopening the viewer."""
-    global _session_locked
-    was_locked = _session_locked
-    _session_locked = bool(active)
-    if was_locked != _session_locked:
-        _log_event("session_lock_detected" if _session_locked else "session_unlocked")
-        _run_user_hook("lock" if _session_locked else "unlock")
-    if _session_locked:
-        _dbg("session lock detected; hiding viewer and suspending idle watch")
-        if is_viewer_active() or _is_showing:
-            try:
-                hide_viewer()
-            except Exception as exc:
-                print(f"Failed to hide viewer on session lock: {exc}", file=sys.stderr)
-        return
-    _dbg("session unlocked; re-arming idle watch")
-    try:
-        _daemon_switch_to_idle_watch()
-    except Exception as exc:
-        print(f"Failed to re-arm idle watch after unlock: {exc}", file=sys.stderr)
+    return session_lock.on_screen_saver_active_changed(_CTL_NS, active)
+
 
 def _monitor_login1_session_lock():
-    """Use logind LockedHint as a fallback to GNOME's optional ScreenSaver signal."""
-    global _login1_session_proxy, _session_locked
-    try:
-        from gi.repository import Gio, GLib
-        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
-        manager = Gio.DBusProxy.new_sync(
-            bus, Gio.DBusProxyFlags.NONE, None,
-            "org.freedesktop.login1", "/org/freedesktop/login1",
-            "org.freedesktop.login1.Manager", None,
-        )
-        session_id = os.environ.get("XDG_SESSION_ID")
-        if session_id:
-            result = manager.call_sync(
-                "GetSession", GLib.Variant("(s)", (session_id,)),
-                Gio.DBusCallFlags.NONE, 2000, None,
-            )
-            (session_path,) = result.unpack()
-        else:
-            try:
-                # A user service is normally a child of the per-user manager,
-                # not of the graphical session.  Consequently GetSessionByPID
-                # cannot resolve the service PID on systems with separate
-                # session and manager scopes.
-                result = manager.call_sync(
-                    "GetSessionByPID", GLib.Variant("(u)", (os.getpid(),)),
-                    Gio.DBusCallFlags.NONE, 2000, None,
-                )
-                (session_path,) = result.unpack()
-            except Exception:
-                result = manager.call_sync(
-                    "ListSessions", None, Gio.DBusCallFlags.NONE, 2000, None,
-                )
-                sessions = result.unpack()[0]
-                session_path = None
-                for candidate_id, uid, _user, seat, candidate_path in sessions:
-                    if uid != os.getuid() or not seat:
-                        continue
-                    candidate = Gio.DBusProxy.new_sync(
-                        bus, Gio.DBusProxyFlags.NONE, None,
-                        "org.freedesktop.login1", candidate_path,
-                        "org.freedesktop.login1.Session", None,
-                    )
-                    active = candidate.get_cached_property("Active")
-                    if active is None or active.get_boolean():
-                        session_path = candidate_path
-                        break
-                if session_path is None:
-                    raise RuntimeError("no active graphical session found")
-        proxy = Gio.DBusProxy.new_sync(
-            bus, Gio.DBusProxyFlags.NONE, None,
-            "org.freedesktop.login1", session_path,
-            "org.freedesktop.login1.Session", None,
-        )
-        _login1_session_proxy = proxy
-
-        def on_properties_changed(_proxy, changed, _invalidated):
-            value = changed.lookup_value("LockedHint", None)
-            if value is not None:
-                try:
-                    _on_screen_saver_active_changed(value.get_boolean())
-                except Exception as exc:
-                    print(f"Failed to process logind lock state: {exc}", file=sys.stderr)
-
-        proxy.connect("g-properties-changed", on_properties_changed)
-        locked = proxy.get_cached_property("LockedHint")
-        if locked is not None:
-            # This is an initial snapshot, not a transition; do not run hooks
-            # merely because the daemon started while the session was locked.
-            _session_locked = locked.get_boolean()
-            if not _session_locked:
-                try:
-                    _daemon_switch_to_idle_watch()
-                except Exception as exc:
-                    print(f"Failed to arm idle watch from initial logind state: {exc}", file=sys.stderr)
-        _log_event("lock_monitor_subscribed", backend="systemd-logind")
-        return True
-    except Exception as exc:
-        _log_event("lock_monitor_failed", backend="systemd-logind", error=type(exc).__name__)
-        print(f"Unable to monitor session lock state via systemd-logind: {exc}", file=sys.stderr)
-        return False
+    return session_lock.monitor_login1_session_lock(_CTL_NS)
 
 
 def _schedule_lock():
-    global _lock_timeout_id
-    try:
-        if _lock_timeout_id is not None:
-            try:
-                from gi.repository import GLib
-                GLib.source_remove(_lock_timeout_id)
-            except Exception as exc:
-                _dbg(f"Suppressed non-fatal exception in _schedule_lock: {exc}")
-            _lock_timeout_id=None
-        cfg=load_config()
-        secs=int(cfg.get("lock_after_seconds", 300) or 0)
-        if secs <=0:
-            return
-        # Don't gate on is_viewer_active here — windows are only present()'d and fullscreen deferred to idle,
-        # so get_visible may still be false and lock would never schedule on first Show
-        from gi.repository import GLib
-        def _do_lock():
-            global _lock_timeout_id
-            _lock_timeout_id=None
-            _log_event("lock_timer_fired")
-            # The viewer can briefly report inactive while its Wayland window
-            # is transitioning even though this daemon still owns the active
-            # screensaver session. Do not silently skip the configured lock.
-            if _is_showing or is_viewer_active():
-                _log_event("session_lock_attempted")
-                # Never dismiss the screensaver unless a lock command reports success.
-                # Async execution keeps the GTK/GLib main loop responsive.
-                def on_locked(locked):
-                    if locked:
-                        try:
-                            hide_viewer()
-                        except Exception as exc:
-                            print(f"Failed to hide viewer after session lock: {exc}",
-                                  file=sys.stderr)
-                _lock_screen_async(on_locked)
-            return False
-        _lock_timeout_id = GLib.timeout_add_seconds(secs, _do_lock)
-    except Exception as exc:
-        _dbg(f"Suppressed non-fatal exception in _schedule_lock: {exc}")
+    return session_lock.schedule_lock(_CTL_NS)
 
 
 def _handle_user_active_watch(add_idle_watch):
-    """Handle Mutter's user-active watch firing.
-
-    While the viewer is showing, its own focus grabs and fullscreen transitions
-    keep this watch firing. Cancelling the lock there meant it never fired
-    during an active screensaver, so restart the delay instead. When no viewer
-    is showing, activity cancels the pending lock and re-arms normal idle.
-    """
-    if _is_showing or is_viewer_active():
-        # lock_after_seconds is a deadline from viewer start: activity must not
-        # push it back, or a screensaver with any input never locks at all.
-        _log_event("lock_deadline_kept", reason="viewer_active")
-    else:
-        _cancel_lock()
-        add_idle_watch()
+    return session_lock.handle_user_active_watch(_CTL_NS, add_idle_watch)
 
 
 def _reset_lock_timer_from_activity():
-    """Restart the configured lock delay after user activity.
-
-    Ignored while the viewer is showing: lock_after_seconds is a fixed deadline
-    from activation, so viewer input cannot postpone the lock indefinitely.
-    """
-    if _is_showing or is_viewer_active():
-        _log_event("lock_deadline_kept", reason="viewer_activity")
-        return
-    _schedule_lock()
+    return session_lock.reset_lock_timer_from_activity(_CTL_NS)
 
 
 def _notify_lock_activity():
-    """Reset the daemon lock timer at most once per second during input activity."""
-    global _activity_reset_last
-    now = time.monotonic()
-    if (
-        _activity_reset_last is not None
-        and now - _activity_reset_last < _ACTIVITY_RESET_INTERVAL
-    ):
-        return False
-    _activity_reset_last = now
-    if _is_viewer_mode:
-        ok, error = _call_daemon("Activity")
-        if not ok:
-            _dbg(f"Could not reset daemon lock timer after activity: {error}")
-    else:
-        _reset_lock_timer_from_activity()
-    return True
+    return session_lock.notify_lock_activity(_CTL_NS)
+
 
 def _cancel_countdown_sources(label, sources, source_remove):
-    """Cancel pending countdown callbacks and hide the warning label."""
-    if sources.get("cancelled"):
-        return
-    sources["cancelled"] = True
-    for key in ("delay", "tick"):
-        source_id = sources.get(key)
-        if source_id is not None:
-            try:
-                source_remove(source_id)
-            except Exception as exc:
-                _dbg(f"Suppressed non-fatal exception cancelling countdown: {exc}")
-            sources[key] = None
-    label.set_visible(False)
+    return session_lock.cancel_countdown_sources(_CTL_NS, label, sources, source_remove)
 
 
 def _cancel_lock():
-    global _lock_timeout_id
-    try:
-        if _lock_timeout_id is not None:
-            from gi.repository import GLib
-            try:
-                GLib.source_remove(_lock_timeout_id)
-            except Exception as exc:
-                _dbg(f"Suppressed non-fatal exception in _cancel_lock: {exc}")
-            _lock_timeout_id=None
-    except Exception as exc:
-        _dbg(f"Suppressed non-fatal exception in _cancel_lock: {exc}")
+    return session_lock.cancel_lock(_CTL_NS)
+
 
 def _close_overview_before_show():
     """Leave an open GNOME Overview before the viewer goes fullscreen.

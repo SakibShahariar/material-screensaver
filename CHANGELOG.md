@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.11] - 2026-12-22
+### Changed
+- Extracted session-lock handling (lock command chain, async locking, lock
+  timer scheduling/cancellation, GNOME ScreenSaver and logind LockedHint
+  tracking, activity-driven timer resets) into
+  `bin/material_screensaver_session_lock.py`. The control script keeps thin
+  wrappers backed by a namespace proxy over its module globals, so every
+  existing call site and test patch point behaves identically. Adds direct
+  module tests. Part of #35.
+
 ## [2.4.10] - 2026-11-26
 ### Added
 - The viewer now logs a structured `viewer_window_created` event for each

@@ -80,7 +80,9 @@ class TestScriptsAndUnits(unittest.TestCase):
         self.assertIn('self.connect("notify::is-active", self.on_preview_activity_changed)', gui)
 
     def test_daemon_suppresses_idle_activation_while_locked(self):
-        ctl = self._read("bin/material-screensaver-ctl.py")
+        # Lock handling lives in material_screensaver_session_lock (#35 split).
+        ctl = (self._read("bin/material-screensaver-ctl.py")
+               + self._read("bin/material_screensaver_session_lock.py"))
         self.assertIn("_session_locked = False", ctl)
         self.assertIn("if _session_locked:\n                _dbg(\"idle watch not armed while session is locked\")", ctl)
         self.assertIn("ignored idle WatchFired while session is locked", ctl)
